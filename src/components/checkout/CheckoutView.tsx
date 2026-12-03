@@ -2,13 +2,16 @@
 
 import { useActionState, useEffect, useState } from "react";
 import Image from "next/image";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { Link } from "@/i18n/navigation";
 import { useCart } from "@/components/providers/CartProvider";
-import { useFormatPrice } from "@/components/providers/ExchangeRateProvider";
+import { useExchangeRate, useFormatPrice } from "@/components/providers/ExchangeRateProvider";
 import { useGuestOrders } from "@/components/providers/GuestOrdersProvider";
 import { placeOrder } from "@/app/[locale]/thanh-toan/actions";
+import { formatPayPalUsd, toPayPalUsd } from "@/lib/format";
+import type { PaymentMethod } from "@/lib/types";
 import { GhnAddressFields } from "./GhnAddressFields";
+import { rememberPayPalCart } from "./PayPalCheckoutSuccess";
 
 type Prefill = { fullName: string; phone: string; address: string; email: string };
 type ShippingConfig = { freeShippingThreshold: number; shippingFee: number };
@@ -26,46 +29,44 @@ export default function CheckoutView({
   prefill,
   shipping,
   ghnEnabled,
+  paypalEnabled,
   termsUrl,
 }: {
   prefill: Prefill;
   shipping: ShippingConfig;
   ghnEnabled: boolean;
+  paypalEnabled: boolean;
   termsUrl: string;
 }) {
   const t = useTranslations("checkout");
   const tNav = useTranslations("nav");
+  const locale = useLocale();
   const { items, subtotal, clear } = useCart();
   const formatPrice = useFormatPrice();
+  const exchangeRate = useExchangeRate();
   const { addOrder } = useGuestOrders();
   const [state, action, pending] = useActionState(placeOrder, null);
   const [ghnFee, setGhnFee] = useState<number | null>(null);
   const [feeLoading, setFeeLoading] = useState(false);
   const [ghnFeeError, setGhnFeeError] = useState<string | null>(null);
-  const [redirecting, setRedirecting] = useState(false);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("cod");
 
   const flatShippingCost = subtotal >= shipping.freeShippingThreshold ? 0 : shipping.shippingFee;
   const shippingCost = ghnEnabled && ghnFee !== null ? ghnFee : flatShippingCost;
   const total = subtotal + shippingCost;
 
   useEffect(() => {
-    if (state?.orderCode) {
-      if (state.guestToken) addOrder(state.orderCode, state.guestToken);
-      clear();
+    if (!state?.orderCode) return;
+    if (state.paymentMethod === "paypal" && state.paymentUrl) {
+      rememberPayPalCart(state.orderCode, items);
+      window.location.replace(state.paymentUrl);
+      return;
     }
+    if (state.guestToken) addOrder(state.orderCode, state.guestToken);
+    clear();
+    if (state.paymentUrl) window.location.href = state.paymentUrl;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state?.orderCode]);
-
-  useEffect(() => {
-    if (state?.paymentUrl) {
-      if (state.orderCode && state.guestToken) addOrder(state.orderCode, state.guestToken);
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setRedirecting(true);
-      clear();
-      window.location.href = state.paymentUrl;
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state?.paymentUrl]);
+  }, [state]);
 
   async function handleWardSelected(selection: WardSelection) {
     setFeeLoading(true);
@@ -93,6 +94,14 @@ export default function CheckoutView({
     } finally {
       setFeeLoading(false);
     }
+  }
+
+  if (state?.paymentUrl) {
+    return (
+      <div className="mx-auto px-6 py-32 text-center" role="status">
+        {t("redirecting")}
+      </div>
+    );
   }
 
   if (state?.orderCode) {
@@ -234,20 +243,27 @@ export default function CheckoutView({
             <div>
               <h2 className="text-[13px] font-semibold uppercase tracking-[0.14em]">{t("paymentHeading")}</h2>
               <div className="mt-5 flex flex-col gap-3">
-                <label className="flex cursor-pointer items-center gap-3 border border-ink px-5 py-4 transition-colors">
+                <label className="flex cursor-pointer items-center gap-3 border border-ink/20 px-5 py-4 transition-colors has-checked:border-ink">
                   <input
                     type="radio"
                     name="payment"
                     value="cod"
-                    defaultChecked
+                    checked={paymentMethod === "cod"}
+                    onChange={() => setPaymentMethod("cod")}
                     className="h-4 w-4 accent-ink"
                   />
                   <span className="text-sm font-medium">{t("cod")}</span>
                 </label>
                 <label className="flex cursor-pointer items-center gap-3 border border-ink/20 px-5 py-4 transition-colors has-checked:border-ink">
-                  <input type="radio" name="payment" value="transfer" className="h-4 w-4 accent-ink" />
+                  <input type="radio" name="payment" value="transfer" checked={paymentMethod === "transfer"} onChange={() => setPaymentMethod("transfer")} className="h-4 w-4 accent-ink" />
                   <span className="text-sm font-medium">{t("transfer")}</span>
                 </label>
+                {paypalEnabled && (
+                  <label className="flex cursor-pointer items-center gap-3 border border-ink/20 px-5 py-4 transition-colors has-checked:border-ink">
+                    <input type="radio" name="payment" value="paypal" checked={paymentMethod === "paypal"} onChange={() => setPaymentMethod("paypal")} className="h-4 w-4 accent-ink" />
+                    <span className="text-sm font-medium">{t("paypal")}</span>
+                  </label>
+                )}
               </div>
             </div>
           </div>
@@ -303,6 +319,12 @@ export default function CheckoutView({
               <span className="font-display text-xl font-bold">{formatPrice(total)}</span>
             </div>
 
+            {paymentMethod === "paypal" && !feeLoading && (
+              <p className="mt-2 text-right text-sm text-ink/70">
+                {t("paypalEstimate", { amount: formatPayPalUsd(toPayPalUsd(total, exchangeRate), locale) })}
+              </p>
+            )}
+
             <label className="mt-6 flex items-start gap-2 text-[13px] leading-relaxed text-ink/70">
               <input type="checkbox" name="terms" required className="mt-0.5 h-4 w-4 shrink-0 accent-ink" />
               <span>
@@ -318,10 +340,10 @@ export default function CheckoutView({
 
             <button
               type="submit"
-              disabled={pending || redirecting}
+              disabled={pending || (paymentMethod === "paypal" && feeLoading)}
               className="mt-4 h-13 w-full bg-ink px-8 text-[13px] font-semibold uppercase tracking-[0.14em] text-paper transition-transform hover:scale-[1.02] disabled:opacity-60"
             >
-              {redirecting ? t("redirecting") : pending ? t("submitting") : t("submit")}
+              {pending ? t("submitting") : paymentMethod === "paypal" ? t("paypalSubmit") : t("submit")}
             </button>
           </div>
         </form>

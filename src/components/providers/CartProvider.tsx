@@ -7,9 +7,10 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { MAX_QTY_PER_PRODUCT } from "@/lib/types";
 
 const STORAGE_KEY = "veritygear-cart";
-export const MAX_QTY_PER_PRODUCT = 10;
+export { MAX_QTY_PER_PRODUCT } from "@/lib/types";
 
 export type CartItem = {
   slug: string;

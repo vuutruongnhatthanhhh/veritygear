@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getPayOS } from "@/lib/payos";
-import { sendNewOrderNotification, sendCustomerOrderConfirmation } from "@/lib/orderNotification";
-import { absoluteUrl } from "@/lib/seo";
+import { sendPaidOrderNotifications } from "@/lib/orderNotification";
 import type { Webhook } from "@payos/node";
 
 // PayOS signs payloads with the checksum key (verified below), so unlike the
@@ -29,6 +28,7 @@ export async function POST(request: NextRequest) {
     .from("orders")
     .select("*, order_items(*)")
     .eq("id", orderCode)
+    .eq("payment_method", "transfer")
     .maybeSingle();
 
   // Order not found — most likely PayOS's own webhook-URL verification ping
@@ -46,48 +46,25 @@ export async function POST(request: NextRequest) {
   }
 
   if (status === "PAID") {
-    const { error } = await admin
+    const { data: updated, error } = await admin
       .from("orders")
       .update({ payment_status: "paid", paid_at: new Date().toISOString(), updated_at: new Date().toISOString() })
-      .eq("id", orderCode);
+      .eq("id", orderCode)
+      .neq("payment_status", "paid")
+      .select("id")
+      .maybeSingle();
     if (error) {
       console.error("Failed to mark order as paid:", error);
       return NextResponse.json({ error: "server_error" }, { status: 500 });
     }
 
-    type OrderItemRow = { product_slug: string; product_name: string; product_image: string | null; price: number; qty: number };
-    const items: OrderItemRow[] = order.order_items ?? [];
-    const locale: "vi" | "en" = order.currency === "USD" ? "en" : "vi";
-    const viewOrderUrl = `${absoluteUrl(locale, `/tai-khoan/don-hang/${order.order_code}`)}${
-      order.guest_token ? `?t=${order.guest_token}` : ""
-    }`;
-    const emailFields = {
-      orderCode: order.order_code,
-      fullName: order.full_name,
-      phone: order.phone,
-      email: order.email,
-      address: order.address,
-      wardName: order.to_ward_name ?? "",
-      districtName: order.to_district_name ?? "",
-      city: order.city,
-      note: order.note ?? "",
-      items: items.map((i) => ({ slug: i.product_slug, name: i.product_name, image: i.product_image ?? "", price: i.price, qty: i.qty })),
-      subtotal: order.subtotal,
-      shippingFee: order.shipping_fee,
-      total: order.total,
-      paymentMethod: "transfer" as const,
-      currency: order.currency,
-      exchangeRate: order.exchange_rate,
-      locale,
-      viewOrderUrl,
-    };
-    await sendNewOrderNotification(emailFields);
-    await sendCustomerOrderConfirmation(emailFields);
+    if (updated) await sendPaidOrderNotifications(order, "transfer");
   } else if (status === "CANCELLED" || status === "EXPIRED") {
     const { error } = await admin
       .from("orders")
       .update({ payment_status: "cancelled", updated_at: new Date().toISOString() })
-      .eq("id", orderCode);
+      .eq("id", orderCode)
+      .neq("payment_status", "paid");
     if (error) {
       console.error("Failed to mark order as cancelled:", error);
       return NextResponse.json({ error: "server_error" }, { status: 500 });

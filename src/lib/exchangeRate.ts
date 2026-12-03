@@ -2,8 +2,7 @@ import { createClient } from "@/lib/supabase/public";
 
 const DEFAULT_USD_TO_VND = 25000;
 
-// Display-only rate (admin-configured) used to show a USD-equivalent price
-// on the English locale. Actual payment always settles in VND via PayOS.
+// Admin-configured rate for English prices and PayPal's USD charge.
 export async function getExchangeRate(): Promise<number> {
   const supabase = await createClient();
   const { data } = await supabase.from("exchange_rate_settings").select("usd_to_vnd_rate").eq("id", 1).single();

@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { getLocale } from "next-intl/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { isPayPalEnabled } from "@/lib/paypal";
 import CheckoutView from "@/components/checkout/CheckoutView";
 
 export const metadata: Metadata = {
@@ -46,6 +47,7 @@ export default async function CheckoutPage() {
         shippingFee: settings?.shipping_fee ?? DEFAULT_SHIPPING_FEE,
       }}
       ghnEnabled={ghnSettings?.enabled ?? false}
+      paypalEnabled={isPayPalEnabled()}
       termsUrl={termsUrl || "/"}
     />
   );

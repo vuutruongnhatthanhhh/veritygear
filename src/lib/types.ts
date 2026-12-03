@@ -49,6 +49,8 @@ export type NewsCategory = {
 
 export const ORDER_STATUSES = ["pending", "confirmed", "shipping", "completed", "cancelled"] as const;
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
+export type PaymentMethod = "cod" | "transfer" | "paypal";
+export const MAX_QTY_PER_PRODUCT = 10;
 
 export type OrderItem = {
   productSlug: string;
@@ -67,7 +69,7 @@ export type Order = {
   address: string;
   city: string;
   note: string;
-  paymentMethod: "cod" | "transfer";
+  paymentMethod: PaymentMethod;
   subtotal: number;
   shippingFee: number;
   total: number;

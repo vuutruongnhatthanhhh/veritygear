@@ -2,19 +2,24 @@
 
 import { randomUUID } from "crypto";
 import { headers } from "next/headers";
-import { getLocale } from "next-intl/server";
+import { getLocale, getTranslations } from "next-intl/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { ghnCalculateFee } from "@/lib/ghn";
 import { getPayOS } from "@/lib/payos";
+import { createPayPalOrder, isPayPalEnabled } from "@/lib/paypal";
+import { paypalCancelUrl, paypalReturnUrl } from "@/lib/paypalPayment";
 import { sendNewOrderNotification, sendCustomerOrderConfirmation } from "@/lib/orderNotification";
 import { getExchangeRate } from "@/lib/exchangeRate";
+import { toPayPalUsd } from "@/lib/format";
 import { localizedPath } from "@/lib/seo";
+import { MAX_QTY_PER_PRODUCT, type PaymentMethod } from "@/lib/types";
 
 export type CheckoutState = {
   error?: string;
   orderCode?: string;
   paymentUrl?: string;
+  paymentMethod?: PaymentMethod;
   guestToken?: string;
 } | null;
 
@@ -53,6 +58,11 @@ async function siteOrigin(): Promise<string> {
 export async function placeOrder(_prev: CheckoutState, formData: FormData): Promise<CheckoutState> {
   const supabase = await createClient();
   const locale = await getLocale();
+  const t = await getTranslations("checkout");
+  const payment = formData.get("payment");
+  const paymentMethod: PaymentMethod = payment === "paypal" || payment === "transfer" ? payment : "cod";
+  if (paymentMethod === "paypal" && !isPayPalEnabled()) return { error: t("paypalUnavailable") };
+  if (paymentMethod === "paypal" && formData.get("terms") !== "on") return { error: t("termsRequired") };
   const currency: "VND" | "USD" = locale === "en" ? "USD" : "VND";
   // Always fetched (not just for USD-locale orders) so the admin
   // notification email can always show a USD equivalent alongside VND.
@@ -63,15 +73,14 @@ export async function placeOrder(_prev: CheckoutState, formData: FormData): Prom
   const userId = user?.id ?? null;
   const guestToken = userId ? null : randomUUID();
 
-  const items = parseItems(formData.get("items_json") as string | null);
-  if (items.length === 0) return { error: "Giỏ hàng đang trống" };
+  let items = parseItems(formData.get("items_json") as string | null);
+  if (items.length === 0) return { error: t("emptyHeading") };
 
   const fullName = (formData.get("fullName") as string)?.trim();
   const phone = (formData.get("phone") as string)?.trim();
   const email = (formData.get("email") as string)?.trim();
   const address = (formData.get("address") as string)?.trim();
   const note = ((formData.get("note") as string) ?? "").trim();
-  const paymentMethod: "cod" | "transfer" = (formData.get("payment") as string) === "transfer" ? "transfer" : "cod";
 
   const toProvinceIdRaw = (formData.get("to_province_id") as string) || "";
   const toProvinceName = ((formData.get("to_province_name") as string) ?? "").trim();
@@ -87,10 +96,36 @@ export async function placeOrder(_prev: CheckoutState, formData: FormData): Prom
   const city = ghnEnabled ? toProvinceName : ((formData.get("city") as string)?.trim() ?? "");
 
   if (!fullName || !phone || !email || !address || !city) {
-    return { error: "Vui lòng điền đầy đủ thông tin giao hàng" };
+    return { error: t("shippingRequired") };
   }
   if (ghnEnabled && (!toProvinceIdRaw || !toDistrictIdRaw || !toWardCode)) {
-    return { error: "Vui lòng chọn đầy đủ Tỉnh/Thành, Quận/Huyện, Phường/Xã" };
+    return { error: t("shippingRegionRequired") };
+  }
+
+  const slugs = items.map((item) => item.slug);
+  let paypalWeights: Map<string, number | null> | undefined;
+  if (paymentMethod === "paypal") {
+    if (new Set(slugs).size !== items.length || items.some((item) => !Number.isInteger(item.qty) || item.qty > MAX_QTY_PER_PRODUCT)) {
+      return { error: t("paypalCartInvalid") };
+    }
+    const stockColumn = locale === "en" ? "is_out_of_stock_global" : "is_out_of_stock_vn";
+    const { data: products, error } = await admin
+      .from("products")
+      .select("slug, name, price, image_url, weight_grams")
+      .in("slug", slugs)
+      .eq("is_active", true)
+      .eq(stockColumn, false);
+    if (error) {
+      console.error("Failed to load products for PayPal checkout:", error);
+      return { error: t("paypalUnavailable") };
+    }
+    if (products?.length !== items.length) return { error: t("paypalCartInvalid") };
+    const productsBySlug = new Map(products.map((product) => [product.slug, product]));
+    paypalWeights = new Map(products.map((product) => [product.slug, product.weight_grams]));
+    items = items.map((item) => {
+      const product = productsBySlug.get(item.slug)!;
+      return { slug: product.slug, qty: item.qty, name: product.name, price: product.price, image: product.image_url ?? "" };
+    });
   }
 
   const { data: settings } = await supabase
@@ -108,9 +143,11 @@ export async function placeOrder(_prev: CheckoutState, formData: FormData): Prom
 
   if (ghnEnabled && ghnSettings?.token && ghnSettings?.shop_id) {
     try {
-      const slugs = items.map((i) => i.slug);
-      const { data: products } = await admin.from("products").select("slug, weight_grams").in("slug", slugs);
-      const weightBySlug = new Map((products ?? []).map((p) => [p.slug, p.weight_grams]));
+      let weightBySlug = paypalWeights;
+      if (!weightBySlug) {
+        const { data: products } = await admin.from("products").select("slug, weight_grams").in("slug", slugs);
+        weightBySlug = new Map((products ?? []).map((product) => [product.slug, product.weight_grams]));
+      }
       const totalWeight = items.reduce((sum, i) => sum + (weightBySlug.get(i.slug) ?? 500) * i.qty, 0);
 
       shippingFee = await ghnCalculateFee(
@@ -129,15 +166,18 @@ export async function placeOrder(_prev: CheckoutState, formData: FormData): Prom
   }
 
   const total = subtotal + shippingFee;
+  const paypalAmountUsd = paymentMethod === "paypal" ? toPayPalUsd(total, exchangeRate) : null;
+  if (paypalAmountUsd !== null && (!Number.isFinite(paypalAmountUsd) || paypalAmountUsd <= 0)) {
+    return { error: t("paypalUnavailable") };
+  }
 
   // Guest orders are inserted via the service-role client instead of the
   // session-bound one — Postgres re-reads the row under RLS to satisfy
   // `.select()` after an insert, and there's deliberately no anon SELECT
   // policy on `orders` (order_code is guessable; an anon SELECT policy would
-  // let anyone enumerate every guest order's name/phone/address/email via
-  // the public anon key). Logged-in users keep using their own session
-  // client, unchanged.
-  const dbClient = userId ? supabase : admin;
+  // let anyone enumerate every guest order's personal details). PayPal
+  // orders also use the service role to protect payment fields and items.
+  const dbClient = userId && paymentMethod !== "paypal" ? supabase : admin;
 
   const { data: order, error: orderError } = await dbClient
     .from("orders")
@@ -151,6 +191,7 @@ export async function placeOrder(_prev: CheckoutState, formData: FormData): Prom
       city,
       note,
       payment_method: paymentMethod,
+      ...(paypalAmountUsd !== null ? { paypal_amount_usd: paypalAmountUsd } : {}),
       subtotal,
       shipping_fee: shippingFee,
       total,
@@ -167,7 +208,11 @@ export async function placeOrder(_prev: CheckoutState, formData: FormData): Prom
     .select("id, order_code")
     .single();
 
-  if (orderError || !order) return { error: orderError?.message ?? "Không thể tạo đơn hàng" };
+  if (orderError || !order) {
+    if (paymentMethod !== "paypal") return { error: orderError?.message ?? "Không thể tạo đơn hàng" };
+    console.error("Failed to save PayPal order:", orderError);
+    return { error: t("paypalUnavailable") };
+  }
 
   const { error: itemsError } = await dbClient.from("order_items").insert(
     items.map((i) => ({
@@ -180,7 +225,36 @@ export async function placeOrder(_prev: CheckoutState, formData: FormData): Prom
     })),
   );
 
-  if (itemsError) return { error: itemsError.message };
+  if (itemsError) {
+    if (paymentMethod !== "paypal") return { error: itemsError.message };
+    console.error("Failed to save PayPal order items:", itemsError);
+    await admin.from("orders").delete().eq("id", order.id);
+    return { error: t("paypalUnavailable") };
+  }
+
+  if (paypalAmountUsd !== null) {
+    try {
+      const payment = await createPayPalOrder({
+        orderCode: order.order_code,
+        usdAmount: paypalAmountUsd,
+        locale,
+        returnUrl: paypalReturnUrl(order.order_code, locale, guestToken).toString(),
+        cancelUrl: paypalCancelUrl(order.order_code, locale, guestToken).toString(),
+      });
+      const { error } = await admin.from("orders").update({ paypal_order_id: payment.id }).eq("id", order.id).select("id").single();
+      if (error) throw error;
+
+      return { paymentMethod: "paypal", paymentUrl: payment.approvalUrl, orderCode: order.order_code, guestToken: guestToken ?? undefined };
+    } catch (error) {
+      console.error("Failed to create PayPal checkout:", error);
+      const { error: cleanupError } = await admin.from("orders")
+        .delete()
+        .eq("id", order.id)
+        .eq("payment_status", "unpaid");
+      if (cleanupError) console.error("Failed to remove unfinished PayPal checkout:", cleanupError);
+      return { error: t("paypalUnavailable") };
+    }
+  }
 
   const origin = await siteOrigin();
   const viewOrderPath = `${localizedPath(locale, `/tai-khoan/don-hang/${order.order_code}`)}${

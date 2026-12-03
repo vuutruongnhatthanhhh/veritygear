@@ -5,7 +5,7 @@ import { redirect } from "@/i18n/navigation";
 import { Link } from "@/i18n/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { formatPrice } from "@/lib/format";
+import { formatPayPalUsd, formatPrice } from "@/lib/format";
 import { getExchangeRate } from "@/lib/exchangeRate";
 import { localizedPath } from "@/lib/seo";
 import type { OrderStatus } from "@/lib/types";
@@ -26,7 +26,7 @@ export default async function OrderDetailPage({
   const tStatus = await getTranslations("orderStatus");
   const tAccount = await getTranslations("account");
   const supabase = await createClient();
-  const rate = await getExchangeRate();
+  const currentRate = await getExchangeRate();
   const {
     data: { user },
   } = await supabase.auth.getUser();
@@ -34,21 +34,21 @@ export default async function OrderDetailPage({
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let order: any = null;
 
-  if (user) {
+  if (typeof guestToken === "string" && guestToken) {
+    const { data } = await createAdminClient()
+      .from("orders")
+      .select("*, order_items(*)")
+      .eq("order_code", code)
+      .eq("guest_token", guestToken)
+      .is("user_id", null)
+      .single();
+    order = data;
+  } else if (user) {
     const { data } = await supabase
       .from("orders")
       .select("*, order_items(*)")
       .eq("order_code", code)
       .eq("user_id", user.id)
-      .single();
-    order = data;
-  } else if (guestToken) {
-    const admin = createAdminClient();
-    const { data } = await admin
-      .from("orders")
-      .select("*, order_items(*)")
-      .eq("order_code", code)
-      .eq("guest_token", guestToken)
       .single();
     order = data;
   } else {
@@ -58,6 +58,8 @@ export default async function OrderDetailPage({
   }
 
   if (!order) notFound();
+  const isPayPal = order.payment_method === "paypal";
+  const rate = isPayPal ? order.exchange_rate ?? currentRate : currentRate;
 
   const items: { product_slug: string; product_name: string; product_image: string | null; price: number; qty: number }[] =
     order.order_items ?? [];
@@ -104,15 +106,20 @@ export default async function OrderDetailPage({
         </div>
         <div>
           <h2 className="mb-3 text-[13px] font-semibold uppercase tracking-[0.14em]">{t("paymentHeading")}</h2>
-          <p className="text-sm text-ink">{order.payment_method === "cod" ? t("cod") : t("transfer")}</p>
-          {order.payment_method === "transfer" && (
+          <p className="text-sm text-ink">{isPayPal ? t("paypal") : order.payment_method === "cod" ? t("cod") : t("transfer")}</p>
+          {(isPayPal || order.payment_method === "transfer") && (
             <p className="mt-1 text-sm text-ink/60">
               {order.payment_status === "paid"
                 ? t("paymentPaid")
                 : order.payment_status === "cancelled"
                   ? t("paymentCancelled")
-                  : t("paymentUnpaid")}
+                  : order.payment_status === "failed"
+                    ? t("paymentFailed")
+                    : t("paymentUnpaid")}
             </p>
+          )}
+          {isPayPal && order.payment_status === "paid" && order.paypal_amount_usd != null && (
+            <p className="mt-1 text-sm text-ink/60">{formatPayPalUsd(order.paypal_amount_usd, locale)}</p>
           )}
         </div>
       </div>

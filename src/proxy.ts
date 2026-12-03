@@ -68,6 +68,8 @@ export async function proxy(request: NextRequest) {
     request.nextUrl.pathname.replace(/^\/(vi|en)(?=\/|$)/, "") || "/";
   const canonicalPath = toCanonicalPath(pathWithoutLocale);
   if (!canonicalPath.startsWith("/tai-khoan")) return response;
+  // The order detail page validates the guest token against the order.
+  if (/^\/tai-khoan\/don-hang\/[^/]+$/.test(canonicalPath) && request.nextUrl.searchParams.has("t")) return response;
 
   const locale = request.nextUrl.pathname.startsWith("/en") ? "en" : "vi";
   const localePrefix = locale === routing.defaultLocale ? "" : `/${locale}`;
